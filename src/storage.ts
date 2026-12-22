@@ -2,9 +2,10 @@ import { Database } from "bun:sqlite";
 import { homedir } from "os";
 import { join } from "path";
 import { mkdirSync, existsSync } from "fs";
-import type { ParsedMessage, Session } from "./types.js";
+import type { ParsedLine, ParsedMessage, Session } from "./types.js";
 
-const DATA_DIR = join(homedir(), ".claude-recorder");
+// CLAUDE_RECORDER_DIR relocates the data directory (tests, trial runs on a copy).
+const DATA_DIR = process.env.CLAUDE_RECORDER_DIR || join(homedir(), ".claude-recorder");
 const DB_PATH = join(DATA_DIR, "recorder.db");
 
 let db: Database | null = null;
@@ -21,8 +22,8 @@ export function getDatabase(): Database {
 
   // Enable WAL mode for better concurrency (allows reads while writing)
   db.exec("PRAGMA journal_mode = WAL");
-  // Set busy timeout to wait up to 5 seconds if database is locked
-  db.exec("PRAGMA busy_timeout = 5000");
+  // Wait for a lock rather than fail: a backfill and the daemon may write at the same time
+  db.exec("PRAGMA busy_timeout = 30000");
 
   initializeSchema(db);
   return db;
@@ -102,6 +103,86 @@ function initializeSchema(db: Database): void {
   `);
 
   ensureToolCallsUnique(db);
+  ensureCaptureSchema(db);
+}
+
+function addColumnIfMissing(db: Database, table: string, column: string, type: string): void {
+  const columns = db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all();
+  if (!columns.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+  }
+}
+
+/**
+ * Schema for capturing everything in a transcript, not only user/assistant text:
+ *
+ * - `entries` holds every transcript line verbatim (all line types, main and
+ *   subagent files). It is the lossless record; `messages` and `tool_calls`
+ *   are views parsed from it and can be rebuilt.
+ * - `transcript_files` tracks each transcript by its path relative to the
+ *   projects root, so a copy restored from a backup lands on the same row
+ *   as the original, and carries the read position.
+ * - `sidecar_files` holds the files Claude Code writes next to a transcript
+ *   (tool-results/, custom-title.json, subagents/*.meta.json, ...).
+ */
+function ensureCaptureSchema(db: Database): void {
+  addColumnIfMissing(db, "messages", "parent_uuid", "TEXT");
+  addColumnIfMissing(db, "messages", "is_sidechain", "INTEGER");
+  addColumnIfMissing(db, "messages", "agent_id", "TEXT");
+  addColumnIfMissing(db, "messages", "git_branch", "TEXT");
+  addColumnIfMissing(db, "messages", "usage", "TEXT");
+  addColumnIfMissing(db, "tool_calls", "is_error", "INTEGER");
+  addColumnIfMissing(db, "sessions", "title", "TEXT");
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS transcript_files (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      rel_path TEXT UNIQUE NOT NULL,
+      session_id TEXT NOT NULL,
+      agent_id TEXT,
+      byte_position INTEGER NOT NULL DEFAULT 0,
+      last_updated TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS entries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      file_id INTEGER NOT NULL,
+      byte_offset INTEGER NOT NULL,
+      line_hash TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      agent_id TEXT,
+      type TEXT NOT NULL,
+      uuid TEXT,
+      timestamp TEXT,
+      raw TEXT NOT NULL,
+      FOREIGN KEY (file_id) REFERENCES transcript_files(id)
+    );
+
+    -- The hash keeps a rewritten file from being mistaken for an already-read one.
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_unique ON entries(file_id, byte_offset, line_hash);
+    CREATE INDEX IF NOT EXISTS idx_entries_session_type ON entries(session_id, type);
+    CREATE INDEX IF NOT EXISTS idx_entries_uuid ON entries(uuid) WHERE uuid IS NOT NULL;
+
+    CREATE TABLE IF NOT EXISTS sidecar_files (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      rel_path TEXT UNIQUE NOT NULL,
+      session_id TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      mtime_ms INTEGER NOT NULL,
+      content BLOB NOT NULL,
+      captured_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_sidecar_files_session ON sidecar_files(session_id);
+    CREATE INDEX IF NOT EXISTS idx_messages_agent ON messages(agent_id) WHERE agent_id IS NOT NULL;
+
+    -- Only re-index when the text changes; filling in the new columns must not churn FTS.
+    DROP TRIGGER IF EXISTS messages_au;
+    CREATE TRIGGER messages_au AFTER UPDATE OF text_content ON messages BEGIN
+      INSERT INTO messages_fts(messages_fts, rowid, text_content) VALUES('delete', old.id, old.text_content);
+      INSERT INTO messages_fts(rowid, text_content) VALUES (new.id, new.text_content);
+    END;
+  `);
 }
 
 /**
@@ -169,14 +250,20 @@ export function endSession(sessionId: string, endTime: Date): void {
   );
 }
 
-export function insertMessage(message: ParsedMessage): void {
-  const db = getDatabase();
-
-  // Insert message (ignore if already exists)
-  const result = db.run(
+/** Insert a message and its tool calls; an existing row only has its missing columns filled in. */
+function writeMessage(db: Database, message: ParsedMessage): void {
+  db.run(
     `
-    INSERT OR IGNORE INTO messages (uuid, session_id, timestamp, role, text_content, thinking_content, model, cwd)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO messages (uuid, session_id, timestamp, role, text_content, thinking_content, model, cwd,
+                          parent_uuid, is_sidechain, agent_id, git_branch, usage)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(uuid) DO UPDATE SET
+      parent_uuid = COALESCE(messages.parent_uuid, excluded.parent_uuid),
+      is_sidechain = COALESCE(messages.is_sidechain, excluded.is_sidechain),
+      agent_id = COALESCE(messages.agent_id, excluded.agent_id),
+      git_branch = COALESCE(messages.git_branch, excluded.git_branch),
+      usage = COALESCE(messages.usage, excluded.usage)
+    WHERE messages.session_id = excluded.session_id
   `,
     [
       message.uuid,
@@ -186,16 +273,20 @@ export function insertMessage(message: ParsedMessage): void {
       message.textContent,
       message.thinkingContent,
       message.model,
-      message.cwd,
+      message.cwd ?? null,
+      message.parentUuid ?? null,
+      message.isSidechain === undefined ? null : message.isSidechain ? 1 : 0,
+      message.agentId ?? null,
+      message.gitBranch ?? null,
+      message.usage ?? null,
     ]
   );
 
-  // Insert tool calls
   for (const tool of message.toolCalls) {
     db.run(
       `
-      INSERT OR IGNORE INTO tool_calls (tool_id, message_uuid, session_id, name, input, output)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT OR IGNORE INTO tool_calls (tool_id, message_uuid, session_id, name, input, output, is_error)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
     `,
       [
         tool.id,
@@ -204,41 +295,160 @@ export function insertMessage(message: ParsedMessage): void {
         tool.name,
         tool.input,
         tool.output,
+        tool.isError === undefined || tool.isError === null ? null : tool.isError ? 1 : 0,
       ]
     );
+    if (tool.output !== null) {
+      writeToolResult(db, tool.id, tool.output, tool.isError === true);
+    }
   }
+}
 
-  // Update session message count
+/** A result arrives after its call was stored, so it is an update, never part of the insert. */
+function writeToolResult(db: Database, toolUseId: string, output: string, isError: boolean): void {
+  db.run(`UPDATE tool_calls SET output = ?, is_error = ? WHERE tool_id = ? AND output IS NULL`, [
+    output,
+    isError ? 1 : 0,
+    toolUseId,
+  ]);
+}
+
+/** message_count is the main conversation only; subagent messages are counted separately. */
+function refreshMessageCount(db: Database, sessionId: string): void {
   db.run(
-    `UPDATE sessions SET message_count = (SELECT COUNT(*) FROM messages WHERE session_id = ?) WHERE id = ?`,
-    [message.sessionId, message.sessionId]
+    `UPDATE sessions SET message_count = (SELECT COUNT(*) FROM messages WHERE session_id = ? AND agent_id IS NULL) WHERE id = ?`,
+    [sessionId, sessionId]
   );
 }
 
-export function getFilePosition(transcriptPath: string): number {
+export function insertMessage(message: ParsedMessage): void {
   const db = getDatabase();
-  const row = db
+  writeMessage(db, message);
+  refreshMessageCount(db, message.sessionId);
+}
+
+export interface TranscriptFileRef {
+  /** Path relative to the projects root, e.g. `<project>/<session>.jsonl`. */
+  relPath: string;
+  sessionId: string;
+  agentId: string | null;
+}
+
+export function getTranscriptPosition(relPath: string): number {
+  const row = getDatabase()
     .query<{ byte_position: number }, [string]>(
-      `SELECT byte_position FROM file_positions WHERE transcript_path = ?`
+      `SELECT byte_position FROM transcript_files WHERE rel_path = ?`
     )
-    .get(transcriptPath);
+    .get(relPath);
   return row?.byte_position ?? 0;
 }
 
-export function setFilePosition(
-  transcriptPath: string,
-  position: number
-): void {
+/**
+ * Store a batch of lines read from one transcript file and advance its read
+ * position, in one transaction: either the lines are stored and the position
+ * moves, or neither happens.
+ */
+export function recordLines(
+  file: TranscriptFileRef,
+  lines: ParsedLine[],
+  newPosition: number
+): { entries: number; messages: number } {
   const db = getDatabase();
-  db.run(
+  let entries = 0;
+  let messages = 0;
+
+  db.transaction(() => {
+    db.run(
+      `INSERT OR IGNORE INTO transcript_files (rel_path, session_id, agent_id) VALUES (?, ?, ?)`,
+      [file.relPath, file.sessionId, file.agentId]
+    );
+    const fileId = db
+      .query<{ id: number }, [string]>(`SELECT id FROM transcript_files WHERE rel_path = ?`)
+      .get(file.relPath)!.id;
+
+    const insertEntry = db.prepare(
+      `INSERT OR IGNORE INTO entries (file_id, byte_offset, line_hash, session_id, agent_id, type, uuid, timestamp, raw)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const touchedSessions = new Set<string>();
+
+    for (const line of lines) {
+      const sessionId = line.sessionId ?? file.sessionId;
+      entries += insertEntry.run(
+        fileId,
+        line.offset,
+        Bun.hash(line.raw).toString(16),
+        sessionId,
+        line.agentId ?? file.agentId,
+        line.type,
+        line.uuid,
+        line.timestamp,
+        line.raw
+      ).changes;
+
+      if (line.message) {
+        // Subagent lines carry agentId themselves; fall back to the file's.
+        if (!line.message.agentId && file.agentId) line.message.agentId = file.agentId;
+        writeMessage(db, line.message);
+        touchedSessions.add(line.message.sessionId);
+        messages++;
+      }
+      for (const result of line.toolResults) {
+        writeToolResult(db, result.toolUseId, result.output, result.isError);
+      }
+      if (line.title) {
+        // A title the user set wins over a generated one.
+        if (line.title.kind === "custom") {
+          db.run(`UPDATE sessions SET title = ? WHERE id = ?`, [line.title.title, sessionId]);
+        } else {
+          db.run(
+            `UPDATE sessions SET title = ? WHERE id = ? AND id NOT IN
+               (SELECT session_id FROM entries WHERE session_id = ? AND type = 'custom-title')`,
+            [line.title.title, sessionId, sessionId]
+          );
+        }
+      }
+    }
+
+    for (const sessionId of touchedSessions) refreshMessageCount(db, sessionId);
+
+    db.run(`UPDATE transcript_files SET byte_position = ?, last_updated = ? WHERE id = ?`, [
+      newPosition,
+      new Date().toISOString(),
+      fileId,
+    ]);
+  })();
+
+  return { entries, messages };
+}
+
+export function getSidecarStamp(relPath: string): { size: number; mtimeMs: number } | null {
+  const row = getDatabase()
+    .query<{ size: number; mtime_ms: number }, [string]>(
+      `SELECT size, mtime_ms FROM sidecar_files WHERE rel_path = ?`
+    )
+    .get(relPath);
+  return row ? { size: row.size, mtimeMs: row.mtime_ms } : null;
+}
+
+export function upsertSidecarFile(
+  relPath: string,
+  sessionId: string,
+  size: number,
+  mtimeMs: number,
+  content: Buffer
+): void {
+  getDatabase().run(
     `
-    INSERT INTO file_positions (transcript_path, byte_position, last_updated)
-    VALUES (?, ?, ?)
-    ON CONFLICT(transcript_path) DO UPDATE SET
-      byte_position = excluded.byte_position,
-      last_updated = excluded.last_updated
+    INSERT INTO sidecar_files (rel_path, session_id, size, mtime_ms, content, captured_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(rel_path) DO UPDATE SET
+      size = excluded.size,
+      mtime_ms = excluded.mtime_ms,
+      content = excluded.content,
+      captured_at = excluded.captured_at
   `,
-    [transcriptPath, position, new Date().toISOString()]
+    [relPath, sessionId, size, mtimeMs, content, new Date().toISOString()]
   );
 }
 
@@ -407,7 +617,7 @@ export function getSessionMessages(sessionId: string): ParsedMessage[] {
       `
     SELECT uuid, session_id, timestamp, role, text_content, thinking_content, model, cwd
     FROM messages
-    WHERE session_id = ?
+    WHERE session_id = ? AND agent_id IS NULL
     ORDER BY timestamp ASC
   `
     )

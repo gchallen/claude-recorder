@@ -184,7 +184,7 @@ export function repairOrphanedSessions(logger?: (msg: string) => void): RepairRe
   // Update message counts for repaired sessions
   db.run(`
     UPDATE sessions SET message_count = (
-      SELECT COUNT(*) FROM messages WHERE messages.session_id = sessions.id
+      SELECT COUNT(*) FROM messages WHERE messages.session_id = sessions.id AND messages.agent_id IS NULL
     )
     WHERE message_count = 0 OR message_count IS NULL
   `);

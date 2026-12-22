@@ -82,10 +82,13 @@ If you prefer to run from source:
 
 ### Import Existing Sessions
 
-To import your existing Claude Code sessions:
+To read in sessions that are already on disk (or to fill in what an older version of the recorder did not store):
 ```bash
-bun run src/import-all.ts
+record-claude backfill                      # the live projects directory
+record-claude backfill /path/to/projects    # another copy, e.g. restored from a backup
 ```
+
+`backfill` only reads what is not already stored, so it is safe to re-run or interrupt. Claude Code deletes transcripts after `cleanupPeriodDays` (30 by default), so anything not read by then is gone.
 
 ## Usage
 
@@ -133,11 +136,21 @@ bun cli stats                           # View statistics
 - Watcher PID files: `~/.claude-recorder/run/`
 - Hook logs: `~/.claude-recorder/logs/hooks.log`
 
+## What Is Stored
+
+Everything Claude Code writes for a session:
+
+- `entries`: every transcript line verbatim (all line types, main and subagent transcripts). This is the lossless record; query it with SQLite's JSON functions, e.g. `json_extract(raw, '$.message.usage')`.
+- `messages` and `tool_calls`: user and assistant messages parsed out of `entries`, with tool inputs and outputs, token usage, `parent_uuid`, `git_branch`, and `agent_id` (set for subagent messages, `NULL` for the main conversation).
+- `sidecar_files`: the files beside a transcript, stored as blobs: `tool-results/` (large tool outputs, images, PDFs), `custom-title.json`, `subagents/*.meta.json`.
+
+Storing everything is not small: expect the database to grow by about as much as the transcripts themselves.
+
 ## How It Works
 
 1. Claude Code fires `SessionStart` hook → registers session, starts daemon if needed
 2. Single daemon monitors all active sessions in `~/.claude/projects/<project>/<session>.jsonl` (`CLAUDE_CONFIG_DIR` is honored, and transcript paths are canonicalized through symlinks so several config dirs can share one `projects/`)
-3. Parser extracts messages and tool calls, stores in SQLite with FTS5
+3. Daemon stores every new transcript line, parses messages and tool calls (with their outputs) into SQLite with FTS5, and does the same for the session's subagent transcripts and sidecar files
 4. Claude Code fires `SessionEnd` hook → unregisters session, daemon finalizes it
 
 ## Troubleshooting

@@ -2,21 +2,12 @@
 import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, unlinkSync } from "fs";
 import { homedir } from "os";
 import { join, dirname } from "path";
-import { parseTranscriptContent } from "./parser.js";
-import {
-  getDatabase,
-  upsertSession,
-  insertMessage,
-  getFilePosition,
-  setFilePosition,
-  endSession,
-  getSession,
-} from "./storage.js";
-import type { TranscriptEntry } from "./types.js";
+import { getDatabase, upsertSession, endSession } from "./storage.js";
+import { getSessionMetadata, ingestSession } from "./ingest.js";
 import { countOrphanedSessions, repairOrphanedSessions } from "./repair.js";
 import { canonicalPath } from "./paths.js";
 
-const RUN_DIR = join(homedir(), ".claude-recorder", "run");
+const RUN_DIR = join(process.env.CLAUDE_RECORDER_DIR || join(homedir(), ".claude-recorder"), "run");
 const SESSIONS_DIR = join(RUN_DIR, "sessions");
 const PID_FILE = join(RUN_DIR, "watcher.pid");
 const POLL_INTERVAL_MS = 5000; // 5 seconds
@@ -35,95 +26,22 @@ function log(message: string): void {
   console.error(`[${timestamp}] ${message}`);
 }
 
-function getSessionMetadata(transcriptPath: string): {
-  sessionId: string;
-  slug: string;
-  projectPath: string;
-  workingDir: string;
-  version: string;
-} | null {
-  if (!existsSync(transcriptPath)) return null;
-
-  const content = readFileSync(transcriptPath, "utf-8");
-  const lines = content.trim().split("\n");
-
-  for (const line of lines) {
-    try {
-      const entry = JSON.parse(line) as TranscriptEntry;
-      if (entry.type === "user" || entry.type === "assistant") {
-        const projectPath = dirname(transcriptPath);
-        const derivedSlug = entry.slug || projectPath.split("/").pop() || "unknown";
-        return {
-          sessionId: entry.sessionId,
-          slug: derivedSlug,
-          projectPath,
-          workingDir: entry.cwd,
-          version: entry.version,
-        };
-      }
-    } catch {
-      continue;
-    }
-  }
-  return null;
-}
-
-function ensureSessionExists(session: WatchedSession): void {
-  const existing = getSession(session.sessionId);
-  if (existing) return;
-
-  const metadata = getSessionMetadata(session.transcriptPath);
-  if (metadata) {
-    upsertSession(
-      metadata.sessionId,
-      metadata.slug,
-      metadata.projectPath,
-      metadata.workingDir,
-      new Date(),
-      metadata.version,
-      session.transcriptPath
-    );
-    log(`[${session.sessionId.slice(0, 8)}] Created missing session row`);
-  }
-}
-
 function processTranscript(session: WatchedSession): void {
-  if (!existsSync(session.transcriptPath)) {
-    return;
-  }
-
   // Key everything by the canonical path so the same transcript reached through
   // different CLAUDE_CONFIG_DIR symlinks is read once.
   session.transcriptPath = canonicalPath(session.transcriptPath);
-  const { transcriptPath } = session;
 
-  const position = getFilePosition(transcriptPath);
-
-  // Read file as buffer to correctly handle byte positions
-  const buffer = readFileSync(transcriptPath);
-  const currentSize = buffer.length;
-
-  if (currentSize <= position) {
-    return; // No new content
-  }
-
-  // Slice by bytes, then convert to string
-  const newBuffer = buffer.subarray(position);
-  const newContent = newBuffer.toString("utf-8");
-
-  const messages = parseTranscriptContent(newContent);
-
-  if (messages.length > 0) {
-    // Ensure the session row exists before inserting messages
-    ensureSessionExists(session);
-
-    log(`[${session.sessionId.slice(0, 8)}] Processing ${messages.length} new messages`);
-    for (const message of messages) {
-      insertMessage(message);
+  try {
+    const result = ingestSession(session.transcriptPath, { live: true });
+    if (result.entries > 0 || result.sidecars > 0) {
+      log(
+        `[${session.sessionId.slice(0, 8)}] Stored ${result.entries} line(s), ${result.messages} message(s), ${result.sidecars} sidecar file(s)`
+      );
     }
+  } catch (err) {
+    // One bad session must not stop the daemon; the position did not move, so it is retried.
+    log(`[${session.sessionId.slice(0, 8)}] Error processing transcript: ${err}`);
   }
-
-  setFilePosition(transcriptPath, currentSize);
 }
 
 function scanForSessions(): void {

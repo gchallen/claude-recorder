@@ -3,12 +3,16 @@ export type ContentBlock =
   | { type: "thinking"; thinking: string }
   | { type: "text"; text: string }
   | { type: "tool_use"; id: string; name: string; input: unknown }
-  | { type: "tool_result"; tool_use_id: string; content: string | unknown };
+  | { type: "tool_result"; tool_use_id: string; content: string | unknown; is_error?: boolean }
+  | { type: "image"; source?: unknown };
 
 // A single entry in the transcript JSONL file
 export interface TranscriptEntry {
-  type: "user" | "assistant" | "file-history-snapshot" | "summary";
+  // Claude Code keeps adding line types; only user/assistant are parsed into
+  // messages, but every line is archived verbatim in the entries table.
+  type: string;
   uuid: string;
+  agentId?: string;
   parentUuid: string | null;
   sessionId: string;
   timestamp: string;
@@ -23,6 +27,7 @@ export interface TranscriptEntry {
     content: string | ContentBlock[];
     model?: string;
     id?: string;
+    usage?: unknown;
   };
   thinkingMetadata?: {
     level: string;
@@ -43,6 +48,13 @@ export interface ParsedMessage {
   toolCalls: ParsedToolCall[];
   model: string | null;
   cwd: string;
+  parentUuid?: string | null;
+  isSidechain?: boolean;
+  /** Set for messages from a subagent transcript; null/undefined for the main conversation. */
+  agentId?: string | null;
+  gitBranch?: string | null;
+  /** message.usage as JSON (token counts), assistant messages only. */
+  usage?: string | null;
 }
 
 export interface ParsedToolCall {
@@ -50,6 +62,30 @@ export interface ParsedToolCall {
   name: string;
   input: string;
   output: string | null;
+  isError?: boolean | null;
+}
+
+/** A tool_result block, which arrives in a later user line than its tool_use. */
+export interface ParsedToolResult {
+  toolUseId: string;
+  output: string;
+  isError: boolean;
+}
+
+/** One complete transcript line: the verbatim text plus whatever was parsed from it. */
+export interface ParsedLine {
+  /** Byte offset of the line within its file. */
+  offset: number;
+  raw: string;
+  /** The line's `type`, or "malformed" when it is not a JSON object. */
+  type: string;
+  uuid: string | null;
+  sessionId: string | null;
+  agentId: string | null;
+  timestamp: string | null;
+  message: ParsedMessage | null;
+  toolResults: ParsedToolResult[];
+  title: { kind: "custom" | "ai"; title: string } | null;
 }
 
 // Session metadata

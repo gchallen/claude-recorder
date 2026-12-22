@@ -14,6 +14,7 @@ import { hookSessionStartCommand, hookSessionEndCommand } from "./commands/hook.
 import { installCommand } from "./commands/install.js";
 import { uninstallCommand } from "./commands/uninstall.js";
 import { repairCommand } from "./commands/repair.js";
+import { backfillCommand } from "./commands/backfill.js";
 import { startDaemon } from "./watcher.js";
 
 const program = new Command();
@@ -21,7 +22,7 @@ const program = new Command();
 program
   .name("record-claude")
   .description("Record and search Claude Code CLI activity")
-  .version("2026.10.0");
+  .version("2026.12.0");
 
 program
   .command("list")
@@ -144,6 +145,15 @@ program
   .description("Find and repair orphaned sessions (messages without session metadata)")
   .action(() => {
     repairCommand();
+  });
+
+program
+  .command("backfill [projectsDirs...]")
+  .description(
+    "Read all transcripts (every line, subagents, tool outputs, sidecar files) from Claude Code projects directories; defaults to the live one"
+  )
+  .action((projectsDirs: string[]) => {
+    backfillCommand(projectsDirs);
   });
 
 // Hidden daemon command for internal use
