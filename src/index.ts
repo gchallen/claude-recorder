@@ -15,6 +15,8 @@ import { installCommand } from "./commands/install.js";
 import { uninstallCommand } from "./commands/uninstall.js";
 import { repairCommand } from "./commands/repair.js";
 import { backfillCommand } from "./commands/backfill.js";
+import { backupCommand, restoreCommand } from "./commands/backup.js";
+import { attentionCommand } from "./commands/attention.js";
 import { startDaemon } from "./watcher.js";
 
 const program = new Command();
@@ -22,7 +24,7 @@ const program = new Command();
 program
   .name("record-claude")
   .description("Record and search Claude Code CLI activity")
-  .version("2026.12.0");
+  .version("2026.12.2");
 
 program
   .command("list")
@@ -156,6 +158,29 @@ program
     backfillCommand(projectsDirs);
   });
 
+program
+  .command("backup")
+  .description("Back up everything recorded since the last backup (the daemon does this on the configured interval)")
+  .option("-d, --dir <dir>", "Backup directory (default: backup.dir in ~/.claude-recorder/config.json)")
+  .action((options) => {
+    return backupCommand(options);
+  });
+
+program
+  .command("attention")
+  .description("Show what attention logging sees now and its most recent rows")
+  .option("-l, --limit <n>", "Rows to show per table", "10")
+  .action((options) => {
+    attentionCommand({ limit: parseInt(options.limit) || 10 });
+  });
+
+program
+  .command("restore <backupSetDir>")
+  .description("Load a backup set (the directory holding manifest.json) into the database")
+  .action((backupSetDir: string) => {
+    return restoreCommand(backupSetDir);
+  });
+
 // Hidden daemon command for internal use
 program
   .command("daemon", { hidden: true })
@@ -164,4 +189,4 @@ program
     startDaemon();
   });
 
-program.parse();
+program.parseAsync();

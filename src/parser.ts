@@ -42,7 +42,7 @@ function str(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
-function parseLine(raw: string, offset: number): ParsedLine {
+export function parseLine(raw: string, offset: number): ParsedLine {
   const line: ParsedLine = {
     offset,
     raw,

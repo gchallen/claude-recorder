@@ -2,8 +2,11 @@ import chalk from "chalk";
 import { readdirSync, readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { homedir } from "os";
-import { getStats, listRecentlyActiveSessions } from "../storage.js";
+import { getDatabase, getStats, listRecentlyActiveSessions } from "../storage.js";
 import { getDaemonPid, getRegisteredSessions } from "../watcher.js";
+import { readBackupState } from "../backup.js";
+import { attentionEnabled, loadBackupConfig } from "../recorder-config.js";
+import { ensureAttentionSchema } from "../attention.js";
 
 const LOG_FILE = join(homedir(), ".claude-recorder", "logs", "hooks.log");
 const SESSIONS_DIR = join(homedir(), ".claude-recorder", "run", "sessions");
@@ -99,6 +102,47 @@ export function statusCommand(): void {
   console.log(`  Sessions: ${chalk.white(stats.totalSessions)}`);
   console.log(`  Messages: ${chalk.white(stats.totalMessages)}`);
   console.log(`  Tool calls: ${chalk.white(stats.totalToolCalls)}`);
+  console.log();
+
+  // Backup
+  console.log(chalk.cyan("Backup:"));
+  try {
+    const config = loadBackupConfig();
+    const state = readBackupState();
+    if (!config) {
+      console.log(chalk.gray("  Not configured (set backup.dir in ~/.claude-recorder/config.json)"));
+    } else {
+      const every = config.intervalHours === 24 ? "daily" : config.intervalHours === 168 ? "weekly" : `every ${config.intervalHours}h`;
+      console.log(`  ${chalk.white(config.dir)} ${chalk.gray(`(${every})`)}`);
+      console.log(
+        `  Last backup: ${state.lastSuccessAt ? formatRelativeTime(new Date(state.lastSuccessAt)) : chalk.yellow("never")}`
+      );
+      if (state.lastError) console.log(chalk.red(`  Last attempt failed: ${state.lastError}`));
+    }
+  } catch (err) {
+    console.log(chalk.red(`  Config error: ${err instanceof Error ? err.message : err}`));
+  }
+  console.log();
+
+  // Attention logging
+  console.log(chalk.cyan("Attention logging:"));
+  if (!attentionEnabled()) {
+    console.log(chalk.gray("  Off (attention.enabled is false in ~/.claude-recorder/config.json)"));
+  } else {
+    try {
+      ensureAttentionSchema();
+      const last = getDatabase()
+        .query<{ timestamp: string | null; n: number }, []>(`SELECT MAX(timestamp) timestamp, COUNT(*) n FROM attention_focus`)
+        .get();
+      console.log(
+        last?.timestamp
+          ? `  ${chalk.white(last.n)} focus row(s), last ${formatRelativeTime(new Date(last.timestamp))} ${chalk.gray("(see record-claude attention)")}`
+          : chalk.gray("  On, nothing recorded yet")
+      );
+    } catch (err) {
+      console.log(chalk.red(`  ${err instanceof Error ? err.message : err}`));
+    }
+  }
   console.log();
 
   // Recently active sessions

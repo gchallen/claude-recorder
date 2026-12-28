@@ -4,6 +4,18 @@ import { homedir } from "os";
 import { join } from "path";
 import { registerSession, unregisterSession, isDaemonRunning } from "../watcher.js";
 import type { HookInput } from "../types.js";
+import { recordHookEvent } from "../attention.js";
+import { attentionEnabled } from "../recorder-config.js";
+
+// Note which tmux pane the session runs in. Never allowed to fail the hook.
+function noteHookEvent(event: string, input: HookInput): void {
+  try {
+    if (!attentionEnabled()) return;
+    recordHookEvent(event, input.session_id, { source: input.source, reason: input.reason, cwd: input.cwd });
+  } catch (err) {
+    log(event, `Could not record hook event: ${err}`);
+  }
+}
 
 const LOG_DIR = join(homedir(), ".claude-recorder", "logs");
 
@@ -64,6 +76,8 @@ export async function hookSessionStartCommand(): Promise<void> {
   } else {
     log("session-start", "Daemon already running");
   }
+
+  noteHookEvent("SessionStart", input);
 }
 
 export async function hookSessionEndCommand(): Promise<void> {
@@ -87,4 +101,5 @@ export async function hookSessionEndCommand(): Promise<void> {
   // Unregister the session - daemon will detect this and finalize
   unregisterSession(session_id);
   log("session-end", "Session unregistered");
+  noteHookEvent("SessionEnd", input);
 }

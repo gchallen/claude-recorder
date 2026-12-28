@@ -47,6 +47,9 @@ record-claude search <query> [-l <limit>]    # Full-text search across sessions
 record-claude export <session> [-f md|json] [-o file]  # Export session
 record-claude stats                          # Show recording statistics
 record-claude backfill [projectsDirs...]     # Read all transcripts not yet stored (default: live projects dir; also accepts backup copies)
+record-claude backup [-d <dir>]              # Incremental backup now (the daemon does this on the configured interval)
+record-claude restore <backupSetDir>         # Load a backup set into the database
+record-claude attention [-l <n>]             # Live attention reading plus the latest stored rows
 record-claude cleanup                        # Remove stale PID files
 record-claude install-hook                   # Install pre-commit hook for auto-export
 record-claude uninstall-hook                 # Remove pre-commit hook
@@ -74,6 +77,9 @@ record-claude uninstall [--all]              # Remove hooks and optionally delet
 - `src/parser.ts` - Parses Claude Code's JSONL transcript format (handles user messages, assistant content blocks, tool calls and results); only consumes newline-terminated lines, so a half-written line is left for the next read
 - `src/storage.ts` - SQLite layer with FTS5 full-text search, stores in `~/.claude-recorder/recorder.db`
 - `src/commands/` - CLI commands (list, show, search, export, stats, status, install-hook, hook, install, uninstall)
+- `src/backup.ts` - Incremental backup and restore (see Backups below)
+- `src/attention.ts` - Attention logging (see below): tmux focus, presence and session-state sampling, schema, hook events
+- `src/recorder-config.ts` - Recorder-wide settings from `~/.claude-recorder/config.json`
 - `src/config.ts` - Project configuration loading from `.claude-recorder.json`
 - `src/session-export.ts` - Shared markdown formatting and session export to project directories
 - `src/skills/` - Slash command implementations (save-session)
@@ -89,6 +95,10 @@ record-claude uninstall [--all]              # Remove hooks and optionally delet
 - `sidecar_files` - Files beside the transcript as blobs (tool-results/, custom-title.json, subagents/*.meta.json)
 - `messages_fts` - FTS5 virtual table for full-text search on message content
 - `file_positions` - Legacy read positions, no longer written (positions live in `transcript_files`)
+
+- `meta` - Key/value; holds `db_id`, a random id that ties a backup set to its database
+
+- `attention_focus`, `attention_presence`, `attention_session_state`, `attention_hook_events` - Attention logging (see below); append-only
 
 Set `CLAUDE_RECORDER_DIR` to use a database somewhere other than `~/.claude-recorder` (tests, trial runs on a copy).
 
@@ -141,6 +151,30 @@ For development mode (manual configuration):
 ```
 
 The watcher stores PID files and logs in `~/.claude-recorder/`.
+
+### Backups
+
+`~/.claude-recorder/config.json` with `{ "backup": { "dir": "...", "interval": "daily" | "weekly" | <hours> } }` turns on automatic backups; without `backup.dir` they are off. Each poll the daemon checks `backupDue()` and, when due, spawns `record-claude backup` as a child process (so a slow destination never blocks recording). State is in `~/.claude-recorder/run/backup.json`; the daemon logs to `~/.claude-recorder/logs/daemon.log`.
+
+A backup set lives in `<dir>/<hostname>/`: `manifest.json` (cursors, segment list with sha256) plus gzipped SQLite segments holding only rows added since the last run:
+- `entries-<from>-<to>` - transcript lines; restore replays them through `recordLines`, which rebuilds `messages`, `tool_calls` and titles, so those tables are not copied
+- `sidecars-*` - sidecar blobs, new or rewritten
+- `legacy-*` - messages/tool calls with no `entries` behind them (recorded before 2026.12.0); written once
+- `attention-<stamp>` - new rows of the attention tables
+- `sessions.sqlite.gz` - the sessions table, rewritten each run
+
+Segments are written as `.partial`, renamed, read back and hash-checked before the manifest lists them. The manifest's `dbId` must match the database's, so a set is never continued from a different (e.g. restored) database; start a new directory after a restore.
+
+### Attention Logging
+
+Records which Claude session is in front of the user and whether the user is there: metadata only, never content. On by default; `{ "attention": { "enabled": false } }` in `config.json` turns it off. The daemon's `AttentionSampler` runs on its own 2 s timer and writes a row only when something changed, plus a heartbeat every 5 minutes (`reason` says which: start, change, input, heartbeat, detached, gone, stop). A state holds from its row to the next row for the same client/session; a gap longer than the heartbeat means the daemon was down.
+
+- `attention_focus` - per tmux client (sampled every 2 s with `tmux list-clients` on every server socket): tmux session, window, pane, the Claude `session_id` running in that pane, and `focused` (terminal focus, NULL unless tmux `focus-events` is on)
+- `attention_presence` - every 10 s: `source = 'tmux'` is one client's last input (works for a client attached over SSH); `source = 'hid'` is this machine's keyboard/mouse idle time, frontmost app and screen lock (macOS; meaningless for a user connected from elsewhere)
+- `attention_session_state` - each running session's pid, pane, status and name, read from Claude Code's own `<config dir>/sessions/<pid>.json` (undocumented format, parsed defensively); this is also how a pane is tied to a session
+- `attention_hook_events` - SessionStart/SessionEnd with `$TMUX_PANE`
+
+All four are backed up (one `attention-<stamp>` segment per run) and restored with `INSERT OR IGNORE` against their unique indexes.
 
 ### Project Session Export
 

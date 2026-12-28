@@ -4,10 +4,8 @@ import { tmpdir } from "os";
 import { join } from "path";
 import type { Database } from "bun:sqlite";
 
-// Storage reads CLAUDE_RECORDER_DIR at import time, so point it at a temp
-// directory first and import the modules under test afterwards.
+// Each test file gets its own data directory (set in beforeAll, since test files share a process).
 const ROOT = mkdtempSync(join(tmpdir(), "claude-recorder-ingest-"));
-process.env.CLAUDE_RECORDER_DIR = join(ROOT, "data");
 
 const SESSION = "11111111-2222-3333-4444-555555555555";
 const PROJECTS = join(ROOT, "projects");
@@ -60,12 +58,15 @@ function count(sql: string, ...params: string[]): number {
 beforeAll(async () => {
   mkdirSync(PROJECT, { recursive: true });
   storage = await import("./storage.js");
+  storage.closeDatabase();
+  process.env.CLAUDE_RECORDER_DIR = join(ROOT, "data");
   ({ ingestSession } = await import("./ingest.js"));
   db = storage.getDatabase();
 });
 
 afterAll(() => {
-  db.close();
+  storage.closeDatabase();
+  delete process.env.CLAUDE_RECORDER_DIR;
   rmSync(ROOT, { recursive: true, force: true });
 });
 

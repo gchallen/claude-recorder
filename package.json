@@ -1,6 +1,6 @@
 {
   "name": "claude-recorder",
-  "version": "2026.12.0",
+  "version": "2026.12.2",
   "description": "Record and search Claude Code CLI activity",
   "type": "module",
   "scripts": {

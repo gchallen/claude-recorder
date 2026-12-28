@@ -5,8 +5,9 @@ import { mkdirSync, existsSync } from "fs";
 import type { ParsedLine, ParsedMessage, Session } from "./types.js";
 
 // CLAUDE_RECORDER_DIR relocates the data directory (tests, trial runs on a copy).
-const DATA_DIR = process.env.CLAUDE_RECORDER_DIR || join(homedir(), ".claude-recorder");
-const DB_PATH = join(DATA_DIR, "recorder.db");
+export function dataDir(): string {
+  return process.env.CLAUDE_RECORDER_DIR || join(homedir(), ".claude-recorder");
+}
 
 let db: Database | null = null;
 
@@ -14,11 +15,12 @@ export function getDatabase(): Database {
   if (db) return db;
 
   // Ensure data directory exists
-  if (!existsSync(DATA_DIR)) {
-    mkdirSync(DATA_DIR, { recursive: true });
+  const dir = dataDir();
+  if (!existsSync(dir)) {
+    mkdirSync(dir, { recursive: true });
   }
 
-  db = new Database(DB_PATH);
+  db = new Database(join(dir, "recorder.db"));
 
   // Enable WAL mode for better concurrency (allows reads while writing)
   db.exec("PRAGMA journal_mode = WAL");
@@ -27,6 +29,12 @@ export function getDatabase(): Database {
 
   initializeSchema(db);
   return db;
+}
+
+/** Close the connection; the next getDatabase() reopens it (and re-reads CLAUDE_RECORDER_DIR). */
+export function closeDatabase(): void {
+  db?.close();
+  db = null;
 }
 
 function initializeSchema(db: Database): void {
@@ -174,6 +182,11 @@ function ensureCaptureSchema(db: Database): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_sidecar_files_session ON sidecar_files(session_id);
+
+    CREATE TABLE IF NOT EXISTS meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_messages_agent ON messages(agent_id) WHERE agent_id IS NOT NULL;
 
     -- Only re-index when the text changes; filling in the new columns must not churn FTS.
@@ -327,6 +340,16 @@ export function insertMessage(message: ParsedMessage): void {
   refreshMessageCount(db, message.sessionId);
 }
 
+/**
+ * A random id created with the database. A backup set records it, so a backup
+ * is never continued from a different database (whose row ids would not line up).
+ */
+export function getDatabaseId(): string {
+  const db = getDatabase();
+  db.run(`INSERT OR IGNORE INTO meta (key, value) VALUES ('db_id', ?)`, [crypto.randomUUID()]);
+  return db.query<{ value: string }, []>(`SELECT value FROM meta WHERE key = 'db_id'`).get()!.value;
+}
+
 export interface TranscriptFileRef {
   /** Path relative to the projects root, e.g. `<project>/<session>.jsonl`. */
   relPath: string;
@@ -351,7 +374,9 @@ export function getTranscriptPosition(relPath: string): number {
 export function recordLines(
   file: TranscriptFileRef,
   lines: ParsedLine[],
-  newPosition: number
+  newPosition: number,
+  // Restoring a backup replays lines in batches; the position must never move backwards there.
+  options: { keepFurthest?: boolean } = {}
 ): { entries: number; messages: number } {
   const db = getDatabase();
   let entries = 0;
@@ -412,7 +437,8 @@ export function recordLines(
 
     for (const sessionId of touchedSessions) refreshMessageCount(db, sessionId);
 
-    db.run(`UPDATE transcript_files SET byte_position = ?, last_updated = ? WHERE id = ?`, [
+    const positionSql = options.keepFurthest ? "MAX(byte_position, ?)" : "?";
+    db.run(`UPDATE transcript_files SET byte_position = ${positionSql}, last_updated = ? WHERE id = ?`, [
       newPosition,
       new Date().toISOString(),
       fileId,

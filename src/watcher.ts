@@ -1,9 +1,13 @@
 #!/usr/bin/env bun
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, unlinkSync } from "fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, statSync, writeFileSync, mkdirSync, readdirSync, unlinkSync } from "fs";
 import { homedir } from "os";
 import { join, dirname } from "path";
 import { getDatabase, upsertSession, endSession } from "./storage.js";
 import { getSessionMetadata, ingestSession } from "./ingest.js";
+import { backupDue } from "./backup.js";
+import { attentionEnabled, loadBackupConfig } from "./recorder-config.js";
+import { AttentionSampler, TMUX_INTERVAL_MS } from "./attention.js";
+import { spawn } from "child_process";
 import { countOrphanedSessions, repairOrphanedSessions } from "./repair.js";
 import { canonicalPath } from "./paths.js";
 
@@ -21,9 +25,23 @@ interface WatchedSession {
 // Currently watched sessions
 const watchedSessions = new Map<string, WatchedSession>();
 
+const LOG_DIR = join(process.env.CLAUDE_RECORDER_DIR || join(homedir(), ".claude-recorder"), "logs");
+const DAEMON_LOG = join(LOG_DIR, "daemon.log");
+const MAX_LOG_BYTES = 10 * 1024 * 1024;
+
+// The daemon is started detached with no stderr, so it keeps its own log file (one previous file is kept).
 function log(message: string): void {
-  const timestamp = new Date().toISOString();
-  console.error(`[${timestamp}] ${message}`);
+  const line = `[${new Date().toISOString()}] ${message}`;
+  console.error(line);
+  try {
+    mkdirSync(LOG_DIR, { recursive: true });
+    if (existsSync(DAEMON_LOG) && statSync(DAEMON_LOG).size > MAX_LOG_BYTES) {
+      renameSync(DAEMON_LOG, DAEMON_LOG + ".1");
+    }
+    appendFileSync(DAEMON_LOG, line + "\n");
+  } catch {
+    // Logging must never stop the daemon.
+  }
 }
 
 function processTranscript(session: WatchedSession): void {
@@ -42,6 +60,53 @@ function processTranscript(session: WatchedSession): void {
     // One bad session must not stop the daemon; the position did not move, so it is retried.
     log(`[${session.sessionId.slice(0, 8)}] Error processing transcript: ${err}`);
   }
+}
+
+let backupRunning = false;
+let backupConfigError: string | null = null;
+
+/**
+ * Start a backup when one is due. It runs as a separate process so a slow
+ * destination never holds up recording, and a failure there cannot take the
+ * daemon down.
+ */
+function maybeStartBackup(): void {
+  if (backupRunning) return;
+
+  let config;
+  try {
+    config = loadBackupConfig();
+    backupConfigError = null;
+  } catch (err) {
+    // Say it once, not every poll.
+    const message = String(err instanceof Error ? err.message : err);
+    if (message !== backupConfigError) log(`Backup config error: ${message}`);
+    backupConfigError = message;
+    return;
+  }
+  if (!config || !backupDue(config.intervalHours)) return;
+
+  // A compiled binary re-invokes itself; in development, run the CLI through bun.
+  const isCompiled = import.meta.path.startsWith("/$bunfs/");
+  const [command, args] = isCompiled
+    ? [process.execPath, ["backup"]]
+    : ["bun", ["run", join(dirname(import.meta.path), "index.ts"), "backup"]];
+
+  log(`Starting backup to ${config.dir}`);
+  backupRunning = true;
+  const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+  let output = "";
+  child.stdout?.on("data", (chunk) => (output += chunk));
+  child.stderr?.on("data", (chunk) => (output += chunk));
+  child.on("error", (err) => {
+    backupRunning = false;
+    log(`Backup could not start: ${err}`);
+  });
+  child.on("exit", (code) => {
+    backupRunning = false;
+    const lastLine = output.trim().split("\n").pop() ?? "";
+    log(code === 0 ? `Backup finished: ${lastLine}` : `Backup FAILED (exit ${code}): ${lastLine}`);
+  });
 }
 
 function scanForSessions(): void {
@@ -220,12 +285,42 @@ export function startDaemon(): void {
     for (const session of watchedSessions.values()) {
       processTranscript(session);
     }
+
+    maybeStartBackup();
   }, POLL_INTERVAL_MS);
+
+  // Attention logging runs on its own, faster clock; a failure there must never stop recording.
+  let sampler: AttentionSampler | null = null;
+  let attentionError: string | null = null;
+  const attentionTick = () => {
+    try {
+      if (!attentionEnabled()) {
+        sampler?.stop();
+        sampler = null;
+        return;
+      }
+      sampler ??= new AttentionSampler();
+      sampler.tick();
+      attentionError = null;
+    } catch (err) {
+      const message = String(err instanceof Error ? err.message : err);
+      if (message !== attentionError) log(`Attention sampling error: ${message}`);
+      attentionError = message;
+    }
+  };
+  attentionTick();
+  const attentionInterval = setInterval(attentionTick, TMUX_INTERVAL_MS);
 
   // Handle shutdown signals
   const shutdown = () => {
     log("Shutting down daemon");
     clearInterval(pollInterval);
+    clearInterval(attentionInterval);
+    try {
+      sampler?.stop();
+    } catch {
+      // Shutting down regardless.
+    }
 
     // Final processing for all sessions
     for (const session of watchedSessions.values()) {

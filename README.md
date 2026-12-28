@@ -135,6 +135,8 @@ bun cli stats                           # View statistics
 - Database: `~/.claude-recorder/recorder.db`
 - Watcher PID files: `~/.claude-recorder/run/`
 - Hook logs: `~/.claude-recorder/logs/hooks.log`
+- Daemon log: `~/.claude-recorder/logs/daemon.log`
+- Settings: `~/.claude-recorder/config.json` (optional; see Backups)
 
 ## What Is Stored
 
@@ -145,6 +147,43 @@ Everything Claude Code writes for a session:
 - `sidecar_files`: the files beside a transcript, stored as blobs: `tool-results/` (large tool outputs, images, PDFs), `custom-title.json`, `subagents/*.meta.json`.
 
 Storing everything is not small: expect the database to grow by about as much as the transcripts themselves.
+
+## Backups
+
+Claude Code deletes its transcripts after 30 days, so the database becomes the only copy. To have the daemon back it up automatically, create `~/.claude-recorder/config.json`:
+
+```json
+{
+  "backup": {
+    "dir": "/Volumes/storage/claude-recorder",
+    "interval": "daily"
+  }
+}
+```
+
+- `dir` is any directory: a network mount, or a folder synced by Box or Google Drive. It must already exist; if it is missing (an unmounted volume) the backup fails and says so instead of writing somewhere else. Each machine writes to its own subdirectory, so several can share one `dir`.
+- `interval` is `"daily"` (the default), `"weekly"`, or a number of hours. A failed backup is retried hourly.
+- Backups are incremental: each run writes only what was recorded since the last one, as gzipped SQLite files, plus a `manifest.json` listing them with their hashes. Every file is read back and checked after it is written.
+- `record-claude status` shows when the last backup ran and whether the last attempt failed. The daemon logs to `~/.claude-recorder/logs/daemon.log`.
+
+```bash
+record-claude backup                 # back up now, to the configured directory
+record-claude backup --dir <dir>     # back up now, somewhere else
+record-claude restore <dir>/<host>   # load a backup set into the database
+```
+
+A backup holds everything the recorder stores, including tool outputs, so treat the destination as private.
+
+## Attention Logging
+
+The daemon also records which Claude session is in front of you and whether you are there, so later analysis can tell "read the plan, then answered" from "came back from another tab and answered". It stores metadata only, never screen or message content, and writes a row only when something changes (plus a heartbeat every five minutes):
+
+- **Focus** (`attention_focus`): for each attached tmux client, the session, window and pane it shows and the Claude session running there, sampled every 2 seconds.
+- **Presence** (`attention_presence`): when input was last seen, from each tmux client (this works over SSH) and from this Mac's own keyboard and mouse, with the frontmost app and whether the screen is locked.
+- **Session state** (`attention_session_state`): each running Claude session's status (busy, idle, ...) as Claude Code reports it.
+- **Hook events** (`attention_hook_events`): session start and end, with the tmux pane.
+
+`record-claude attention` shows a live reading and the latest rows. To record whether the terminal window itself has focus, add `set -g focus-events on` to `~/.tmux.conf`; without it the `focused` column is empty. To turn attention logging off, put `{ "attention": { "enabled": false } }` in `~/.claude-recorder/config.json`.
 
 ## How It Works
 
